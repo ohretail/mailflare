@@ -10,6 +10,8 @@ import type { LoadingTransitionProps } from "./loading-transition-types";
 
 const MINIMUM_LOADING_TIME = 600;
 const COMPLETION_TIME = 220;
+// Loads often start in waves, so they must stay finished this long before the splash fills the bar.
+const SETTLE_TIME = 200;
 const MAXIMUM_DATA_WAIT = 10_000;
 const SPLASH_ICON = "/icon-192.png";
 let hasShownInitialLoadingTransition = false;
@@ -26,6 +28,16 @@ function arrivedFromInsideApp(): boolean {
 	} catch { return false; }
 }
 
+// True when the person moved to this address inside the app, so it is not the page they opened.
+function navigatedSinceLoad(): boolean {
+	try {
+		const [entry] = performance.getEntriesByType("navigation");
+		if (!entry) return false;
+		const path = new URL(entry.name).pathname;
+		return path !== window.location.pathname && !ENTRY_PATHS.includes(path);
+	} catch { return false; }
+}
+
 function splashAlreadySeen(): boolean {
 	return hasShownInitialLoadingTransition || arrivedFromInsideApp();
 }
@@ -39,10 +51,10 @@ function rememberSplashSeen() {
 	hasShownInitialLoadingTransition = true;
 }
 
-export function LoadingTransition({ children, ready }: LoadingTransitionProps) {
+export function LoadingTransition({ children, ready, waitForData = true }: LoadingTransitionProps) {
 	const { t } = useLanguage();
 	// Always true on the server and first render so hydration matches; corrected before paint below.
-	const [showInitialLoader, setShowInitialLoader] = useState(true);
+	const [showInitialLoader, setShowInitialLoader] = useState(() => !hasShownInitialLoadingTransition);
 	const [startedAt] = useState(() => Date.now());
 	const [progress, setProgress] = useState(8);
 	const [loaderVisible, setLoaderVisible] = useState(showInitialLoader);
@@ -66,19 +78,21 @@ export function LoadingTransition({ children, ready }: LoadingTransitionProps) {
 	}, []);
 	const loadingContext = useMemo(() => ({ reportLoading }), [reportLoading]);
 	useLayoutEffect(() => {
-		if (!splashAlreadySeen()) return;
+		if (!splashAlreadySeen() && (waitForData || !navigatedSinceLoad())) return;
 		// eslint-disable-next-line react-hooks/set-state-in-effect -- sessionStorage is only readable on the client, and this must apply before first paint
 		setShowInitialLoader(false);
 		setLoaderVisible(false);
 		setContentVisible(true);
 		setInitialLoadComplete(true);
-	}, []);
-	const canComplete = ready && pageMounted && (dataWaitExpired || (pendingLoads === 0 && fetchingQueries === 0));
+	}, [waitForData]);
+	// Without waiting for data the splash only covers the session check: no minimum time, finishing pause or fade.
+	const canComplete = ready && (!waitForData || (pageMounted && (dataWaitExpired || (pendingLoads === 0 && fetchingQueries === 0))));
 
 	useEffect(() => {
 		if (canComplete) return;
 		const timer = window.setInterval(() => {
-			setProgress((current) => Math.min(92, current + Math.max(1, (92 - current) * 0.08)));
+			// A fast rush to about 80%, then a slow creep toward 99% while data is still loading. Never moves backwards.
+			setProgress((current) => current >= 99 ? current : current + Math.max((85 - current) * 0.2, (99 - current) * 0.005));
 		}, 90);
 		return () => window.clearInterval(timer);
 	}, [canComplete]);
@@ -97,8 +111,8 @@ export function LoadingTransition({ children, ready }: LoadingTransitionProps) {
 
 	useEffect(() => {
 		if (!canComplete) return;
-		const remaining = showInitialLoader
-			? Math.max(0, MINIMUM_LOADING_TIME - (Date.now() - startedAt))
+		const remaining = showInitialLoader && waitForData
+			? Math.max(SETTLE_TIME, MINIMUM_LOADING_TIME - (Date.now() - startedAt))
 			: 0;
 		const completeTimer = window.setTimeout(() => setProgress(100), remaining);
 		const revealTimer = window.setTimeout(() => {
@@ -108,13 +122,15 @@ export function LoadingTransition({ children, ready }: LoadingTransitionProps) {
 				setContentVisible(true);
 			}
 			setInitialLoadComplete(true);
-		}, remaining + COMPLETION_TIME);
+		}, waitForData ? remaining + COMPLETION_TIME : 0);
 		return () => {
 			window.clearTimeout(completeTimer);
 			window.clearTimeout(revealTimer);
 		};
-	}, [canComplete, showInitialLoader, startedAt]);
+	}, [canComplete, showInitialLoader, startedAt, waitForData]);
 
+	// Without waiting for data, a page that needs no splash draws itself while the session is still being checked.
+	const showContent = ready || (!waitForData && !showInitialLoader);
 	const showTopLoadingBar = initialLoadComplete && (!ready || visibleLoads > 0);
 
 	return (
@@ -123,17 +139,18 @@ export function LoadingTransition({ children, ready }: LoadingTransitionProps) {
 				<style dangerouslySetInnerHTML={{ __html: SPLASH_GUARD_STYLE }} />
 				<script dangerouslySetInnerHTML={{ __html: SPLASH_GUARD_SCRIPT }} suppressHydrationWarning />
 				{showTopLoadingBar && <RouteLoadingBar />}
-				{!ready && !showInitialLoader && <div aria-hidden="true"><RouteSkeleton /></div>}
-				{ready && (
+				{!showContent && !showInitialLoader && <div aria-hidden="true"><RouteSkeleton /></div>}
+				{showContent && (
 					<div
-						className={`min-h-dvh transition-opacity duration-300 ${contentVisible ? "opacity-100" : "opacity-0"}`}
+						data-content-hidden={contentVisible ? undefined : ""}
+						className={`min-h-dvh ${waitForData ? "transition-opacity duration-300" : ""} ${contentVisible ? "opacity-100" : "opacity-0"}`}
 					>
 						{children}
 					</div>
 				)}
 				<div
 					role="status"
-					className={`splash-overlay fixed inset-0 z-[100] flex items-center justify-center bg-[#f6f8fc] transition-opacity duration-300 ${
+					className={`splash-overlay fixed inset-0 z-[100] flex items-center justify-center bg-[#f6f8fc] ${waitForData ? "transition-opacity duration-300" : ""} ${
 						loaderVisible ? "opacity-100" : "pointer-events-none opacity-0"
 					}`}
 				>
